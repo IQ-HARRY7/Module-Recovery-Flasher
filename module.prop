@@ -1,0 +1,6 @@
+id=recovery_flasher
+name=Recovery Flasher & Auto-Rollback Guard
+version=1.0.0
+versionCode=100
+author=IQ_HARRY_07
+description=Fast dd flasher for recovery, boot, init_boot, and vendor_boot with verified stock/ backups, early-boot crash detection, forensic crash reports, automatic rollback, and an offline WebUI.

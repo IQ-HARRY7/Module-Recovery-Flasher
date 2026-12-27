@@ -1,0 +1,1109 @@
+#!/system/bin/sh
+# Recovery Flasher CLI & JSON API (rfctl)
+# Single source of truth used by lifecycle hooks, action.sh, and WebUI (ksu.exec).
+
+RF_SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+if [ -z "${RF_MODDIR:-}" ]; then
+  RF_MODDIR=$(CDPATH= cd -- "$RF_SCRIPT_DIR/.." && pwd)
+fi
+export RF_MODDIR
+
+. "$RF_MODDIR/lib/common.sh"
+
+trap 'rf_lock_release' EXIT INT TERM
+
+# ---------------------------------------------------------------------------
+# Internal helpers
+# ---------------------------------------------------------------------------
+
+rf_perform_rollback() {
+  _trigger="$1"
+  _signals="$2"
+  _summary_msg="$3"
+  _allow_reboot="$4"
+  _create_report="${5:-1}"
+
+  rf_config_load
+  rf_active_load
+
+  _tl=""
+  _tl_add() {
+    _tl="${_tl}[$(rf_now_iso)] $1
+"
+  }
+
+  _tl_add "Rollback initiated (trigger=${_trigger}, signals=${_signals})"
+
+  if [ -z "$ACT_STOCK_FILE" ] || [ -z "$ACT_BLOCK_PATH" ]; then
+    ACT_LAST_ERROR="Rollback aborted: missing stock file or target block path in active state"
+    rf_mode_set "ERROR"
+    rf_active_save
+    _tl_add "ERROR: $ACT_LAST_ERROR"
+    rf_history_add "rollback" "error" "$ACT_LAST_ERROR" "$ACT_PARTITION" "$_trigger"
+    if [ "$_create_report" = "1" ]; then
+      rf_collect_crash_report "$_trigger" "$_signals" "$_summary_msg" 0 0 0 0 "0" "$ACT_LAST_ERROR" "$_tl"
+      ACT_LAST_CRASH_ID="$LAST_CREATED_CRASH_ID"
+      rf_active_save
+    fi
+    return 1
+  fi
+
+  _stock_path="$RF_STOCK_DIR/$ACT_STOCK_FILE"
+  if [ ! -f "$_stock_path" ] || [ -L "$_stock_path" ]; then
+    ACT_LAST_ERROR="Rollback aborted: stock backup missing or symlink ($_stock_path)"
+    rf_mode_set "ERROR"
+    rf_active_save
+    _tl_add "ERROR: $ACT_LAST_ERROR"
+    rf_history_add "rollback" "error" "$ACT_LAST_ERROR" "$ACT_PARTITION" "$_trigger"
+    if [ "$_create_report" = "1" ]; then
+      rf_collect_crash_report "$_trigger" "$_signals" "$_summary_msg" 0 0 0 0 "0" "$ACT_LAST_ERROR" "$_tl"
+      ACT_LAST_CRASH_ID="$LAST_CREATED_CRASH_ID"
+      rf_active_save
+    fi
+    return 1
+  fi
+
+  rf_mode_set "ROLLING_BACK"
+  _tl_add "Target: ${ACT_PARTITION} (${ACT_BLOCK_PATH}) <- stock/${ACT_STOCK_FILE}"
+  _tl_add "Starting fast dd restore (bs=${ACT_DD_BS:-$CFG_DD_BLOCK_SIZE}, verify=${ACT_VERIFY_ROLLBACK:-$CFG_VERIFY_ROLLBACK_WRITE}, retry=1)"
+
+  # Priority #1: restore stock partition FIRST to minimize brick/crash exposure
+  _rb_ok=0
+  if rf_dd_flash "$_stock_path" "$ACT_BLOCK_PATH" "${ACT_DD_BS:-$CFG_DD_BLOCK_SIZE}" \
+       "${ACT_VERIFY_ROLLBACK:-$CFG_VERIFY_ROLLBACK_WRITE}" "$ACT_STOCK_SHA256" 1; then
+    _rb_ok=1
+    _tl_add "dd restore SUCCESS in ${DD_ELAPSED_MS}ms (${DD_MBPS} MB/s), verify_ms=${DD_VERIFY_MS}ms, verified=${DD_VERIFIED}"
+  else
+    _rb_ok=0
+    _tl_add "dd restore FAILED: ${DD_ERR}"
+  fi
+
+  # Priority #2: save forensic crash report while pstore / dmesg / logcat are intact
+  _cid=""
+  if [ "$_create_report" = "1" ]; then
+    _tl_add "Collecting crash diagnostics (pstore, last_kmsg, dmesg, logcat, recovery logs, props)"
+    if rf_collect_crash_report "$_trigger" "$_signals" "$_summary_msg" \
+         "$_rb_ok" "$DD_ELAPSED_MS" "$DD_VERIFY_MS" "$DD_VERIFIED" "$DD_MBPS" "$DD_ERR" "$_tl"; then
+      _cid="$LAST_CREATED_CRASH_ID"
+      ACT_LAST_CRASH_ID="$_cid"
+    fi
+  fi
+
+  ACT_LAST_ROLLBACK_AT=$(rf_now_iso)
+  ACT_LAST_ROLLBACK_MS="$DD_ELAPSED_MS"
+  ACT_LAST_ROLLBACK_VERIFIED="$DD_VERIFIED"
+  ACT_LAST_TRIGGER="$_trigger"
+
+  if [ "$_rb_ok" = "1" ]; then
+    ACT_LAST_ERROR=""
+    rf_mode_set "ROLLED_BACK"
+    rf_history_add "rollback" "ok" "Restored stock/${ACT_STOCK_FILE} to ${ACT_PARTITION} in ${DD_ELAPSED_MS}ms" "$ACT_PARTITION" "trigger=${_trigger},crash=${_cid}"
+  else
+    ACT_LAST_ERROR="$DD_ERR"
+    rf_mode_set "ERROR"
+    rf_history_add "rollback" "error" "Rollback failed on ${ACT_PARTITION}: ${DD_ERR}" "$ACT_PARTITION" "trigger=${_trigger},crash=${_cid}"
+  fi
+
+  # Optional SD card mirror of summary
+  if [ -n "$_cid" ] && [ "$CFG_MIRROR_REPORTS_SDCARD" = "1" ] && [ -d "$(dirname "$RF_SDCARD_EXPORT_DIR")" ]; then
+    mkdir -p "$RF_SDCARD_EXPORT_DIR" 2>/dev/null || true
+    cp "$RF_REPORTS_DIR/$_cid/summary.json" "$RF_SDCARD_EXPORT_DIR/${_cid}_summary.json" 2>/dev/null || true
+  fi
+
+  # Priority #3: reboot ONLY for critical boot partitions & ONLY ONCE (anti reboot-loop guard)
+  _should_reboot=0
+  if [ "$_rb_ok" = "1" ] && [ "$_allow_reboot" = "1" ] && [ "${ACT_AUTO_REBOOT:-$CFG_AUTO_REBOOT_ON_ROLLBACK}" = "1" ]; then
+    if rf_is_critical_boot_part "$ACT_PARTITION" && [ "${ACT_ROLLBACK_REBOOT_COUNT:-0}" -lt 1 ]; then
+      _should_reboot=1
+      ACT_ROLLBACK_REBOOT_COUNT=$(( ${ACT_ROLLBACK_REBOOT_COUNT:-0} + 1 ))
+    fi
+  fi
+
+  rf_active_save
+  rf_sync
+
+  if [ "$_should_reboot" = "1" ]; then
+    rf_history_add "reboot" "info" "Auto-rebooting into restored stock ${ACT_PARTITION}" "$ACT_PARTITION" "$_cid"
+    rf_sync
+    "$RF_BIN_REBOOT" >/dev/null 2>&1 || true
+  fi
+
+  [ "$_rb_ok" = "1" ] && return 0 || return 1
+}
+
+# Preflight builder -> writes JSON to stdout and returns 0 if no hard fails, 2 if hard fail
+rf_run_preflight() {
+  _part="$1"
+  _flash_name="$2"
+  _stock_name="$3"
+
+  _fail_count=0
+  _warn_count=0
+  _checks=""
+  _add_check() {
+    _ck_id="$1"
+    _ck_level="$2"
+    _ck_title="$3"
+    _ck_detail="$4"
+    [ "$_ck_level" = "fail" ] && _fail_count=$((_fail_count + 1))
+    [ "$_ck_level" = "warn" ] && _warn_count=$((_warn_count + 1))
+    _item=$(printf '{"id":"%s","level":"%s","title":"%s","detail":"%s"}' \
+      "$(rf_json_str "$_ck_id")" "$(rf_json_str "$_ck_level")" \
+      "$(rf_json_str "$_ck_title")" "$(rf_json_str "$_ck_detail")")
+    if [ -n "$_checks" ]; then _checks="${_checks},${_item}"; else _checks="$_item"; fi
+  }
+
+  _block_path=""
+  _part_size=0
+  _slot=""
+  _is_crit=false
+
+  if ! rf_valid_partition "$_part"; then
+    _add_check "partition" "fail" "Invalid partition name" "Allowed: recovery, boot, init_boot, vendor_boot (with optional _a/_b)."
+  else
+    case "$_part" in
+      *_a) _slot="_a" ;;
+      *_b) _slot="_b" ;;
+    esac
+    rf_is_critical_boot_part "$_part" && _is_crit=true
+    _node=$(rf_resolve_partition_node "$_part" 2>/dev/null || echo "")
+    if [ -z "$_node" ]; then
+      _add_check "partition" "fail" "Partition node not found" "Could not find /dev/block/by-name/${_part} on this device."
+    else
+      _block_path=$(rf_realpath "$_node")
+      _part_size=$(rf_block_size "$_block_path")
+      if [ "$RF_TEST_MODE" != "1" ] && [ ! -b "$_block_path" ]; then
+        _add_check "block_type" "fail" "Target is not a block device" "${_block_path} is not a raw block node."
+      else
+        _add_check "partition" "pass" "Partition node resolved" "${_node} -> ${_block_path} (${_part_size} bytes)"
+      fi
+      if [ -w "$_block_path" ]; then
+        _add_check "writable" "pass" "Block device writable" "Current root session has write access to ${_block_path}."
+      else
+        _add_check "writable" "warn" "Write check inconclusive" "Ensure running with full root privileges."
+      fi
+    fi
+  fi
+
+  # Flash image checks
+  _f_size=0; _f_sha=""; _f_fmt="unknown"; _f_magic="none"; _f_sparse=0; _f_valid=0; _f_root="unknown"
+  if ! rf_valid_filename "$_flash_name"; then
+    _add_check "flash_file" "fail" "Invalid flash filename" "Select a valid .img file from flash/."
+  elif [ ! -f "$RF_FLASH_DIR/$_flash_name" ] || [ -L "$RF_FLASH_DIR/$_flash_name" ]; then
+    _add_check "flash_file" "fail" "Flash image missing" "flash/${_flash_name} does not exist or is a symlink."
+  else
+    rf_inspect_image_vars "flash" "$_flash_name"
+    _f_size="$HDR_SIZE"; _f_sha="$HDR_SHA256"; _f_fmt="$HDR_FORMAT"; _f_magic="$HDR_MAGIC"
+    _f_sparse="$HDR_IS_SPARSE"; _f_valid="$HDR_IS_VALID_MAGIC"; _f_root="$HDR_ROOT_HINT"
+
+    if [ "$_f_size" -le 0 ]; then
+      _add_check "flash_empty" "fail" "Flash image is empty" "flash/${_flash_name} has 0 bytes."
+    elif [ "$_f_sparse" = "1" ]; then
+      _add_check "flash_sparse" "fail" "Sparse image blocked" "flash/${_flash_name} is an Android sparse image (0xed26ff3a). Convert with simg2img before raw dd."
+    else
+      _add_check "flash_format" "$( [ "$_f_valid" = "1" ] && echo pass || echo warn )" \
+        "$( [ "$_f_valid" = "1" ] && echo "Flash header valid (${_f_fmt})" || echo "Unrecognized flash header (${_f_magic})" )" \
+        "$( [ "$_f_valid" = "1" ] && echo "Magic ${_f_magic}, size ${_f_size} bytes." || echo "Expected ANDROID! or VNDRBOOT magic. Only proceed if you are certain this raw image matches ${_part}." )"
+    fi
+
+    if [ "$_part_size" -gt 0 ] && [ "$_f_size" -gt "$_part_size" ]; then
+      _add_check "flash_fit" "fail" "Flash image exceeds partition" "${_f_size} bytes > ${_part_size} bytes (${_part})."
+    elif [ "$_part_size" -gt 0 ]; then
+      _add_check "flash_fit" "pass" "Flash image fits partition" "${_f_size} / ${_part_size} bytes."
+    fi
+
+    # Format/partition mismatch sanity check
+    _bp=$(rf_base_partition "$_part")
+    if [ "$_bp" = "vendor_boot" ] && [ "$_f_magic" = "ANDROID!" ]; then
+      _add_check "magic_mismatch" "warn" "Header/partition mismatch" "vendor_boot normally uses VNDRBOOT magic, but image has ANDROID!."
+    elif [ "$_bp" != "vendor_boot" ] && [ "$_f_magic" = "VNDRBOOT" ]; then
+      _add_check "magic_mismatch" "warn" "Header/partition mismatch" "${_part} normally uses ANDROID! magic, but image has VNDRBOOT."
+    fi
+
+    # Root loss warning for boot/init_boot
+    if [ "$_bp" = "boot" ] || [ "$_bp" = "init_boot" ]; then
+      case "$_f_root" in
+        magisk|kernelsu|apatch)
+          _add_check "root_hint" "pass" "Root patch signature detected" "Detected '${_f_root}' markers inside flash/${_flash_name}." ;;
+        *)
+          _add_check "root_hint" "warn" "Possible root loss warning" "No Magisk/KernelSU/APatch marker detected in flash/${_flash_name}. Flashing an unpatched ${_bp} may temporarily remove root (and prevent early-boot hook!)." ;;
+      esac
+    fi
+  fi
+
+  # Stock backup checks
+  _s_size=0; _s_sha=""; _s_fmt="unknown"; _s_magic="none"; _s_sparse=0; _s_valid=0
+  if ! rf_valid_filename "$_stock_name"; then
+    _add_check "stock_file" "fail" "Invalid stock filename" "Select a valid backup .img file from stock/."
+  elif [ ! -f "$RF_STOCK_DIR/$_stock_name" ] || [ -L "$RF_STOCK_DIR/$_stock_name" ]; then
+    _add_check "stock_file" "fail" "Stock backup missing" "stock/${_stock_name} does not exist. Dump the live partition to stock/ first."
+  else
+    rf_inspect_image_vars "stock" "$_stock_name"
+    _s_size="$HDR_SIZE"; _s_sha="$HDR_SHA256"; _s_fmt="$HDR_FORMAT"; _s_magic="$HDR_MAGIC"
+    _s_sparse="$HDR_IS_SPARSE"; _s_valid="$HDR_IS_VALID_MAGIC"
+
+    if [ "$_s_size" -le 0 ]; then
+      _add_check "stock_empty" "fail" "Stock backup is empty" "stock/${_stock_name} has 0 bytes."
+    elif [ "$_s_sparse" = "1" ]; then
+      _add_check "stock_sparse" "fail" "Stock backup is sparse" "Rollback requires a raw .img backup, not a sparse image."
+    else
+      _add_check "stock_format" "$( [ "$_s_valid" = "1" ] && echo pass || echo warn )" \
+        "$( [ "$_s_valid" = "1" ] && echo "Stock backup verified (${_s_fmt})" || echo "Stock header unrecognized (${_s_magic})" )" \
+        "$( [ "$_s_valid" = "1" ] && echo "Magic ${_s_magic}, SHA-256 prefix $(printf '%.12s' "$_s_sha")." || echo "Rollback image lacks ANDROID!/VNDRBOOT magic." )"
+    fi
+
+    if [ "$_part_size" -gt 0 ] && [ "$_s_size" -gt "$_part_size" ]; then
+      _add_check "stock_fit" "fail" "Stock backup exceeds partition" "${_s_size} bytes > ${_part_size} bytes (${_part})."
+    elif [ "$_part_size" -gt 0 ]; then
+      _add_check "stock_fit" "pass" "Stock backup fits partition" "${_s_size} / ${_part_size} bytes."
+    fi
+  fi
+
+  # Identical file check
+  if [ -n "$_f_sha" ] && [ -n "$_s_sha" ] && [ "$_f_sha" = "$_s_sha" ]; then
+    _add_check "identical" "warn" "Flash and stock are identical" "Both images share SHA-256 $(printf '%.12s' "$_f_sha"). Flashing will be a no-op."
+  fi
+
+  # Critical boot / recovery notice
+  if [ "$_is_crit" = "true" ]; then
+    _add_check "boot_risk" "warn" "Critical boot partition (${_part})" "Magisk/KSU runs only after the kernel mounts /data (post-fs-data). If the image hard-crashes before userspace, bootloader A/B fallback or fastboot is required."
+  else
+    _add_check "boot_risk" "pass" "Standalone recovery partition" "Android can boot normally even if recovery crashes; post-fs-data auto-rollback restores stock silently."
+  fi
+
+  # Pstore check
+  if [ -d "$RF_PSTORE_DIR" ] && [ -r "$RF_PSTORE_DIR" ]; then
+    _add_check "pstore" "pass" "pstore/ramoops accessible" "${RF_PSTORE_DIR} is readable for kernel panic detection."
+  else
+    _add_check "pstore" "warn" "pstore unavailable" "Kernel panic ramoops not readable; relying on bootreason, attempt counter, and live watchdog."
+  fi
+
+  # Estimate dd speed (conservative 250 MB/s UFS estimate)
+  _est_ms=$(awk -v b="$_f_size" 'BEGIN { ms = int((b / 1048576.0) / 250.0 * 1000); if (ms < 15) ms = 15; print ms }')
+  _rb_est_ms=$(awk -v b="$_s_size" 'BEGIN { ms = int((b / 1048576.0) / 250.0 * 1000); if (ms < 15) ms = 15; print ms }')
+
+  _can_flash=true
+  [ "$_fail_count" -gt 0 ] && _can_flash=false
+
+  printf '{"ok":true,"can_flash":%s,"fail_count":%s,"warn_count":%s,"partition":"%s","block_path":"%s","part_size":%s,"slot":"%s","is_critical":%s,"flash_file":"%s","flash_size":%s,"flash_sha256":"%s","flash_format":"%s","flash_root_hint":"%s","stock_file":"%s","stock_size":%s,"stock_sha256":"%s","stock_format":"%s","est_flash_ms":%s,"est_rollback_ms":%s,"checks":[%s]}\n' \
+    "$_can_flash" "$_fail_count" "$_warn_count" \
+    "$(rf_json_str "$_part")" "$(rf_json_str "$_block_path")" "${_part_size:-0}" \
+    "$(rf_json_str "$_slot")" "$_is_crit" \
+    "$(rf_json_str "$_flash_name")" "${_f_size:-0}" "$(rf_json_str "$_f_sha")" \
+    "$(rf_json_str "$_f_fmt")" "$(rf_json_str "$_f_root")" \
+    "$(rf_json_str "$_stock_name")" "${_s_size:-0}" "$(rf_json_str "$_s_sha")" \
+    "$(rf_json_str "$_s_fmt")" "$_est_ms" "$_rb_est_ms" "$_checks"
+
+  [ "$_fail_count" -eq 0 ] && return 0 || return 2
+}
+
+# ---------------------------------------------------------------------------
+# Subcommand handlers
+# ---------------------------------------------------------------------------
+
+cmd_status() {
+  rf_ensure_dirs
+  rf_config_load
+  rf_active_load
+  _mode=$(rf_mode_get)
+  _slot=$(rf_getprop ro.boot.slot_suffix)
+  _ab=$(rf_getprop ro.build.ab_update)
+  _dyn=$(rf_getprop ro.boot.dynamic_partitions)
+  _model=$(rf_getprop ro.product.model)
+  _device=$(rf_getprop ro.product.device)
+  _android=$(rf_getprop ro.build.version.release)
+  _patch=$(rf_getprop ro.build.version.security_patch)
+  _br=$(rf_getprop sys.boot.reason)
+  [ -z "$_br" ] && _br=$(rf_getprop ro.boot.bootreason)
+  _boot_comp=$(rf_getprop sys.boot_completed)
+  _kernel=$(uname -r 2>/dev/null || echo "unknown")
+
+  # Detect root framework
+  _root_fw="unknown"
+  if [ -d /data/adb/ksu ] || [ -n "${KSU:-}" ]; then
+    _root_fw="KernelSU"
+  elif [ -d /data/adb/ap ] || [ -n "${APATCH:-}" ]; then
+    _root_fw="APatch"
+  elif [ -d /data/adb/magisk ] || command -v magisk >/dev/null 2>&1; then
+    _root_fw="Magisk"
+  fi
+
+  _pstore_ok=false
+  _pstore_cnt=0
+  if [ -d "$RF_PSTORE_DIR" ] && [ -r "$RF_PSTORE_DIR" ]; then
+    _pstore_ok=true
+    for _pf in "$RF_PSTORE_DIR"/*; do [ -f "$_pf" ] && _pstore_cnt=$((_pstore_cnt + 1)); done
+  fi
+  _last_kmsg_ok=false
+  [ -r "$RF_LAST_KMSG" ] && _last_kmsg_ok=true
+
+  _flash_cnt=0
+  for _f in "$RF_FLASH_DIR"/*; do [ -f "$_f" ] && [ ! -L "$_f" ] && [ "$(basename "$_f")" != "README.txt" ] && _flash_cnt=$((_flash_cnt + 1)); done
+  _stock_cnt=0
+  for _f in "$RF_STOCK_DIR"/*; do [ -f "$_f" ] && [ ! -L "$_f" ] && [ "$(basename "$_f")" != "README.txt" ] && _stock_cnt=$((_stock_cnt + 1)); done
+
+  _report_cnt=0
+  _unread_cnt=0
+  _latest_report="null"
+  if [ -r "$RF_REPORTS_INDEX" ] && [ -s "$RF_REPORTS_INDEX" ]; then
+    _report_cnt=$(wc -l < "$RF_REPORTS_INDEX" | tr -d ' \t\r\n')
+    _unread_cnt=$(grep -c '"read":false' "$RF_REPORTS_INDEX" 2>/dev/null || true)
+    _unread_cnt=$(printf '%s' "$_unread_cnt" | tr -d ' \t\r\n')
+    [ -z "$_unread_cnt" ] && _unread_cnt=0
+    _lr=$(tail -n 1 "$RF_REPORTS_INDEX" 2>/dev/null || echo "")
+    [ -n "$_lr" ] && _latest_report="$_lr"
+  fi
+
+  _free_bytes=$(rf_free_bytes "$RF_MODDIR")
+
+  printf '{"ok":true,"version":"%s","version_code":%s,"mode":"%s","moddir":"%s","root_framework":"%s","device":{"model":"%s","codename":"%s","android":"%s","patch_level":"%s","kernel":"%s","slot_suffix":"%s","ab_update":"%s","dynamic_partitions":"%s","bootreason":"%s","boot_completed":"%s"},"capabilities":{"pstore_readable":%s,"pstore_files":%s,"last_kmsg_readable":%s,"free_bytes":%s,"test_mode":%s},"counts":{"flash":%s,"stock":%s,"reports":%s,"unread_reports":%s},"active":%s,"config":%s,"latest_report":%s}\n' \
+    "$RF_VERSION" "$RF_VERSION_CODE" "$_mode" "$(rf_json_str "$RF_MODDIR")" "$(rf_json_str "$_root_fw")" \
+    "$(rf_json_str "$_model")" "$(rf_json_str "$_device")" "$(rf_json_str "$_android")" \
+    "$(rf_json_str "$_patch")" "$(rf_json_str "$_kernel")" "$(rf_json_str "$_slot")" \
+    "$(rf_json_str "$_ab")" "$(rf_json_str "$_dyn")" "$(rf_json_str "$_br")" \
+    "$(rf_json_str "$_boot_comp")" \
+    "$_pstore_ok" "$_pstore_cnt" "$_last_kmsg_ok" "${_free_bytes:-0}" \
+    "$( [ "$RF_TEST_MODE" = "1" ] && echo true || echo false )" \
+    "$_flash_cnt" "$_stock_cnt" "${_report_cnt:-0}" "${_unread_cnt:-0}" \
+    "$(rf_active_json)" "$(rf_config_json)" "$_latest_report"
+}
+
+cmd_partitions() {
+  printf '{"ok":true,"slot_suffix":"%s","partitions":%s}\n' \
+    "$(rf_json_str "$(rf_getprop ro.boot.slot_suffix)")" "$(rf_list_partitions_json)"
+}
+
+cmd_files() {
+  rf_ensure_dirs
+  _emit_dir() {
+    _dk="$1"
+    _dir=$(rf_dir_for_key "$_dk")
+    _first=1
+    printf '['
+    for _f in "$_dir"/*; do
+      [ -f "$_f" ] && [ ! -L "$_f" ] || continue
+      _bn=$(basename "$_f")
+      case "$_bn" in
+        .*|README.txt|*.tmp.*) continue ;;
+      esac
+      _obj=$(rf_inspect_image_json "$_dk" "$_bn" 2>/dev/null) || continue
+      if [ "$_first" -eq 0 ]; then printf ','; fi
+      _first=0
+      printf '%s' "$_obj"
+    done
+    printf ']'
+  }
+  printf '{"ok":true,"flash":%s,"stock":%s}\n' "$(_emit_dir flash)" "$(_emit_dir stock)"
+}
+
+cmd_inspect_image() {
+  _dk="$1"; _name="$2"
+  rf_valid_dir_key "$_dk" || { rf_json_error "Invalid directory key (expected flash or stock)" "BAD_DIR"; return 1; }
+  rf_valid_filename "$_name" || { rf_json_error "Invalid filename" "BAD_NAME"; return 1; }
+  _obj=$(rf_inspect_image_json "$_dk" "$_name") || { rf_json_error "File not found or unreadable" "NOT_FOUND"; return 1; }
+  printf '{"ok":true,"image":%s}\n' "$_obj"
+}
+
+cmd_backup() {
+  _part="$1"
+  _out_name="$2"
+  _force=0
+  [ "${3:-}" = "--force" ] && _force=1
+
+  rf_valid_partition "$_part" || { rf_json_error "Invalid partition" "BAD_PART"; return 1; }
+  if [ -z "$_out_name" ]; then
+    _out_name="stock_${_part}_$(rf_now_stamp).img"
+  fi
+  rf_valid_filename "$_out_name" || { rf_json_error "Invalid backup filename" "BAD_NAME"; return 1; }
+  case "$_out_name" in
+    *.img|*.bin) ;;
+    *) _out_name="${_out_name}.img" ;;
+  esac
+
+  _node=$(rf_resolve_partition_node "$_part" 2>/dev/null) || { rf_json_error "Partition $_part not found" "NO_PART"; return 1; }
+  _real=$(rf_realpath "$_node")
+  _dest="$RF_STOCK_DIR/$_out_name"
+  if [ -e "$_dest" ] && [ "$_force" != "1" ]; then
+    rf_json_error "stock/$_out_name already exists (use overwrite option to replace)" "EXISTS"
+    return 1
+  fi
+
+  rf_lock_acquire || { rf_json_error "Another operation is in progress" "BUSY"; return 1; }
+  rf_config_load
+  _psz=$(rf_block_size "$_real")
+  _free=$(rf_free_bytes "$RF_STOCK_DIR")
+  if [ "$_free" -gt 0 ] && [ "$_psz" -gt 0 ] && [ "$_free" -lt $((_psz + 8388608)) ]; then
+    rf_json_error "Insufficient free space for backup (${_free} bytes free, need ${_psz})" "NO_SPACE"
+    return 1
+  fi
+
+  _tmp="${_dest}.tmp.$$"
+  _t0=$(rf_uptime_ms)
+  if ! dd if="$_real" of="$_tmp" bs="$CFG_DD_BLOCK_SIZE" >/dev/null 2>&1; then
+    rm -f "$_tmp"
+    rf_json_error "Failed dumping $_part from $_real" "DD_FAIL"
+    return 1
+  fi
+  rf_sync
+  _t1=$(rf_uptime_ms)
+  _ms=$((_t1 - _t0))
+  [ "$_ms" -lt 1 ] && _ms=1
+  mv -f "$_tmp" "$_dest" || { rm -f "$_tmp"; rf_json_error "Failed finalizing backup file" "IO_FAIL"; return 1; }
+  rf_sync
+
+  _img_json=$(rf_inspect_image_json "stock" "$_out_name")
+  _bsz=$(rf_file_size "$_dest")
+  _mbps=$(awk -v b="$_bsz" -v ms="$_ms" 'BEGIN { printf "%.1f", (b / 1048576.0) / (ms / 1000.0) }')
+  rf_history_add "backup" "ok" "Backed up ${_part} to stock/${_out_name} (${_ms}ms, ${_mbps} MB/s)" "$_part" "$_out_name"
+  printf '{"ok":true,"elapsed_ms":%s,"mbps":"%s","image":%s}\n' "$_ms" "$_mbps" "$_img_json"
+}
+
+cmd_browse_dir() {
+  _req="${1:-}"
+  if [ -z "$_req" ]; then
+    _old_ifs="$IFS"
+    IFS=':'
+    for _r in $RF_BROWSE_ROOTS; do
+      if [ -d "$_r" ]; then
+        _req="$_r"
+        break
+      fi
+    done
+    IFS="$_old_ifs"
+  fi
+  _safe=$(rf_path_under_allowed_root "$_req") || { rf_json_error "Path outside allowed storage roots" "FORBIDDEN"; return 1; }
+  [ -d "$_safe" ] || { rf_json_error "Directory not found" "NOT_FOUND"; return 1; }
+
+  _parent=$(dirname "$_safe")
+  _parent_ok=""
+  if [ "$_parent" != "$_safe" ] && rf_path_under_allowed_root "$_parent" >/dev/null 2>&1; then
+    _parent_ok="$_parent"
+  fi
+
+  _first=1
+  printf '{"ok":true,"path":"%s","parent":"%s","entries":[' "$(rf_json_str "$_safe")" "$(rf_json_str "$_parent_ok")"
+  for _e in "$_safe"/*; do
+    [ -e "$_e" ] || continue
+    _bn=$(basename "$_e")
+    case "$_bn" in
+      .*) continue ;;
+    esac
+    if [ -d "$_e" ] && [ ! -L "$_e" ]; then
+      [ "$_first" -eq 0 ] && printf ','
+      _first=0
+      printf '{"name":"%s","path":"%s","type":"dir","size":0,"mtime":%s}' \
+        "$(rf_json_str "$_bn")" "$(rf_json_str "$_e")" "$(rf_file_mtime "$_e")"
+    elif [ -f "$_e" ] && [ ! -L "$_e" ]; then
+      case "$_bn" in
+        *.img|*.IMG|*.bin|*.BIN)
+          [ "$_first" -eq 0 ] && printf ','
+          _first=0
+          printf '{"name":"%s","path":"%s","type":"file","size":%s,"mtime":%s}' \
+            "$(rf_json_str "$_bn")" "$(rf_json_str "$_e")" "$(rf_file_size "$_e")" "$(rf_file_mtime "$_e")"
+          ;;
+      esac
+    fi
+  done
+  printf ']}\n'
+}
+
+cmd_import_file() {
+  _dk="$1"
+  _src="$2"
+  _dest_name="${3:-}"
+  _force=0
+  [ "${4:-}" = "--force" ] && _force=1
+
+  rf_valid_dir_key "$_dk" || { rf_json_error "Invalid target dir (flash|stock)" "BAD_DIR"; return 1; }
+  _safe_src=$(rf_path_under_allowed_root "$_src") || { rf_json_error "Source path outside allowed storage roots" "FORBIDDEN"; return 1; }
+  [ -f "$_safe_src" ] && [ ! -L "$_safe_src" ] || { rf_json_error "Source file not found or is a symlink" "NOT_FOUND"; return 1; }
+
+  [ -z "$_dest_name" ] && _dest_name=$(basename "$_safe_src")
+  rf_valid_filename "$_dest_name" || { rf_json_error "Invalid destination filename" "BAD_NAME"; return 1; }
+  _dir=$(rf_dir_for_key "$_dk")
+  _dest="$_dir/$_dest_name"
+  if [ -e "$_dest" ] && [ "$_force" != "1" ]; then
+    rf_json_error "${_dk}/${_dest_name} already exists" "EXISTS"
+    return 1
+  fi
+
+  _sz=$(rf_file_size "$_safe_src")
+  _free=$(rf_free_bytes "$_dir")
+  if [ "$_free" -gt 0 ] && [ "$_free" -lt $((_sz + 8388608)) ]; then
+    rf_json_error "Insufficient free space to import image" "NO_SPACE"
+    return 1
+  fi
+
+  rf_lock_acquire || { rf_json_error "Another operation is in progress" "BUSY"; return 1; }
+  _tmp="${_dest}.tmp.$$"
+  if ! cp "$_safe_src" "$_tmp" 2>/dev/null; then
+    rm -f "$_tmp"
+    rf_json_error "Failed copying file" "IO_FAIL"
+    return 1
+  fi
+  rf_sync
+  mv -f "$_tmp" "$_dest" || { rm -f "$_tmp"; rf_json_error "Failed moving imported file" "IO_FAIL"; return 1; }
+  _img_json=$(rf_inspect_image_json "$_dk" "$_dest_name")
+  rf_history_add "import" "ok" "Imported ${_dest_name} into ${_dk}/" "" "$_safe_src"
+  printf '{"ok":true,"image":%s}\n' "$_img_json"
+}
+
+cmd_delete_file() {
+  _dk="$1"
+  _name="$2"
+  _force=0
+  [ "${3:-}" = "--force" ] && _force=1
+
+  rf_valid_dir_key "$_dk" || { rf_json_error "Invalid directory key" "BAD_DIR"; return 1; }
+  rf_valid_filename "$_name" || { rf_json_error "Invalid filename" "BAD_NAME"; return 1; }
+  _dir=$(rf_dir_for_key "$_dk")
+  _path="$_dir/$_name"
+  [ -f "$_path" ] && [ ! -L "$_path" ] || { rf_json_error "File not found" "NOT_FOUND"; return 1; }
+
+  _mode=$(rf_mode_get)
+  rf_active_load
+  case "$_mode" in
+    ARMED_BOOT|ARMED_RECOVERY|ROLLING_BACK)
+      if { [ "$_dk" = "stock" ] && [ "$ACT_STOCK_FILE" = "$_name" ]; } || \
+         { [ "$_dk" = "flash" ] && [ "$ACT_FLASH_FILE" = "$_name" ]; }; then
+        rf_json_error "Cannot delete image referenced by active boot guard (${_mode})" "ARMED_PROTECT"
+        return 1
+      fi
+      ;;
+  esac
+  if [ "$_dk" = "stock" ] && [ "$_force" != "1" ]; then
+    rf_json_error "Deleting a stock backup requires explicit confirmation (--force)" "CONFIRM_STOCK"
+    return 1
+  fi
+
+  rm -f "$_path" || { rf_json_error "Failed deleting file" "IO_FAIL"; return 1; }
+  rf_history_add "delete" "ok" "Deleted ${_dk}/${_name}" "" ""
+  printf '{"ok":true,"deleted":"%s/%s"}\n' "$(rf_json_str "$_dk")" "$(rf_json_str "$_name")"
+}
+
+cmd_preflight() {
+  rf_run_preflight "$1" "$2" "$3"
+}
+
+cmd_flash() {
+  _part="$1"
+  _flash_name="$2"
+  _stock_name="$3"
+  _force=0
+  [ "${4:-}" = "--force" ] && _force=1
+
+  rf_lock_acquire || { rf_json_error "Another operation is in progress" "BUSY"; return 1; }
+  rf_config_load
+
+  # Run strict preflight gate
+  _pf_out=$(rf_run_preflight "$_part" "$_flash_name" "$_stock_name")
+  _pf_rc=$?
+  if [ "$_pf_rc" -ne 0 ]; then
+    printf '%s\n' "$_pf_out" | sed 's/"ok":true/"ok":false,"code":"PREFLIGHT_FAIL","error":"Pre-flight safety checks failed"/'
+    return 1
+  fi
+  _warn_cnt=$(printf '%s' "$_pf_out" | sed -n 's/.*"warn_count":\([0-9]*\).*/\1/p')
+  if [ "${_warn_cnt:-0}" -gt 0 ] && [ "$_force" != "1" ]; then
+    printf '%s\n' "$_pf_out" | sed 's/"ok":true/"ok":false,"code":"CONFIRM_WARNINGS","error":"Pre-flight warnings require explicit acknowledgement (--force)"/'
+    return 1
+  fi
+
+  _node=$(rf_resolve_partition_node "$_part")
+  _block=$(rf_realpath "$_node")
+  _psz=$(rf_block_size "$_block")
+  _slot=""
+  case "$_part" in *_a) _slot="_a" ;; *_b) _slot="_b" ;; esac
+
+  rf_inspect_image_vars "flash" "$_flash_name"
+  _f_size="$HDR_SIZE"; _f_sha="$HDR_SHA256"
+  rf_inspect_image_vars "stock" "$_stock_name"
+  _s_size="$HDR_SIZE"; _s_sha="$HDR_SHA256"
+
+  # Snapshot pstore & recovery log baselines BEFORE writing the partition
+  rf_snapshot_baselines
+
+  # Populate armed state (rollback guard ready before flash starts!)
+  rf_active_reset
+  ACT_PARTITION="$_part"
+  ACT_BASE_PART=$(rf_base_partition "$_part")
+  ACT_BLOCK_PATH="$_block"
+  ACT_PART_SIZE="$_psz"
+  ACT_SLOT="$_slot"
+  ACT_FLASH_FILE="$_flash_name"
+  ACT_FLASH_SIZE="$_f_size"
+  ACT_FLASH_SHA256="$_f_sha"
+  ACT_STOCK_FILE="$_stock_name"
+  ACT_STOCK_SIZE="$_s_size"
+  ACT_STOCK_SHA256="$_s_sha"
+  ACT_ATTEMPT_COUNT=0
+  ACT_MAX_ATTEMPTS="$CFG_MAX_BOOT_ATTEMPTS"
+  ACT_ROLLBACK_REBOOT_COUNT=0
+  ACT_ARMED_AT=$(rf_now_iso)
+  ACT_ARMED_EPOCH=$(rf_now_epoch)
+  ACT_VERIFY_FLASH="$CFG_VERIFY_FLASH_WRITE"
+  ACT_VERIFY_ROLLBACK="$CFG_VERIFY_ROLLBACK_WRITE"
+  ACT_WATCHDOG_TIMEOUT="$CFG_WATCHDOG_TIMEOUT_SEC"
+  ACT_SETTLE_DELAY="$CFG_SETTLE_DELAY_SEC"
+  ACT_AUTO_REBOOT="$CFG_AUTO_REBOOT_ON_ROLLBACK"
+  ACT_STRICT_RECOVERY="$CFG_STRICT_RECOVERY_ROLLBACK"
+  ACT_DD_BS="$CFG_DD_BLOCK_SIZE"
+
+  if rf_is_critical_boot_part "$_part"; then
+    _arm_mode="ARMED_BOOT"
+  else
+    _arm_mode="ARMED_RECOVERY"
+  fi
+  rf_active_save
+  rf_mode_set "$_arm_mode"
+  rf_sync
+
+  # Execute fast dd flash
+  if ! rf_dd_flash "$RF_FLASH_DIR/$_flash_name" "$_block" "$CFG_DD_BLOCK_SIZE" \
+       "$CFG_VERIFY_FLASH_WRITE" "$_f_sha" 0; then
+    _ferr="$DD_ERR"
+    rf_history_add "flash" "error" "Flash failed on ${_part}: ${_ferr} — initiating instant rollback" "$_part" "$_flash_name"
+    # Immediate inline rollback if write/verify failed!
+    rf_perform_rollback "flash_write_failure" "dd_or_verify_mismatch" "Forward flash failed (${_ferr}); automatically restored stock/${_stock_name}" 0 1
+    rf_json_error "Flash failed (${_ferr}); stock backup rollback attempted" "FLASH_FAIL"
+    return 1
+  fi
+
+  ACT_FLASH_MS="$DD_ELAPSED_MS"
+  ACT_VERIFY_MS="$DD_VERIFY_MS"
+  ACT_FLASH_MBPS="$DD_MBPS"
+  rf_active_save
+  rf_history_add "flash" "ok" "Flashed flash/${_flash_name} -> ${_part} (${DD_ELAPSED_MS}ms, ${DD_MBPS} MB/s) & armed ${_arm_mode}" "$_part" "stock=${_stock_name}"
+
+  printf '{"ok":true,"mode":"%s","partition":"%s","block_path":"%s","flash_file":"%s","flash_sha256":"%s","stock_file":"%s","stock_sha256":"%s","flash_ms":%s,"verify_ms":%s,"verified":%s,"mbps":"%s","readback_sha256":"%s","armed_at":"%s"}\n' \
+    "$_arm_mode" "$(rf_json_str "$_part")" "$(rf_json_str "$_block")" \
+    "$(rf_json_str "$_flash_name")" "$(rf_json_str "$_f_sha")" \
+    "$(rf_json_str "$_stock_name")" "$(rf_json_str "$_s_sha")" \
+    "$DD_ELAPSED_MS" "$DD_VERIFY_MS" "$( [ "$DD_VERIFIED" = "1" ] && echo true || echo false )" \
+    "$DD_MBPS" "$(rf_json_str "$DD_READBACK_SHA")" "$(rf_json_str "$ACT_ARMED_AT")"
+}
+
+cmd_rollback() {
+  _reason="manual_rollback"
+  _allow_reboot=1
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --reason) shift; _reason="${1:-manual_rollback}" ;;
+      --no-reboot) _allow_reboot=0 ;;
+    esac
+    shift
+  done
+
+  rf_lock_acquire || { rf_json_error "Another operation is in progress" "BUSY"; return 1; }
+  if rf_perform_rollback "$_reason" "user_triggered" "Manual rollback requested (${_reason})" "$_allow_reboot" 1; then
+    rf_active_load
+    printf '{"ok":true,"mode":"%s","partition":"%s","stock_file":"%s","rollback_ms":%s,"verified":%s,"crash_id":"%s"}\n' \
+      "$(rf_mode_get)" "$(rf_json_str "$ACT_PARTITION")" "$(rf_json_str "$ACT_STOCK_FILE")" \
+      "${ACT_LAST_ROLLBACK_MS:-0}" "$( [ "${ACT_LAST_ROLLBACK_VERIFIED:-0}" = "1" ] && echo true || echo false )" \
+      "$(rf_json_str "$ACT_LAST_CRASH_ID")"
+    return 0
+  else
+    rf_active_load
+    rf_json_error "${ACT_LAST_ERROR:-Rollback failed}" "ROLLBACK_FAIL"
+    return 1
+  fi
+}
+
+cmd_disarm() {
+  rf_lock_acquire || { rf_json_error "Another operation is in progress" "BUSY"; return 1; }
+  rf_active_load
+  _prev=$(rf_mode_get)
+  ACT_ATTEMPT_COUNT=0
+  ACT_VERIFIED_AT=$(rf_now_iso)
+  ACT_LAST_ERROR=""
+  rf_active_save
+  rf_mode_set "VERIFIED"
+  rf_history_add "verify" "ok" "Guard manually disarmed / marked verified (was ${_prev})" "$ACT_PARTITION" ""
+  printf '{"ok":true,"previous_mode":"%s","mode":"VERIFIED","verified_at":"%s"}\n' \
+    "$(rf_json_str "$_prev")" "$(rf_json_str "$ACT_VERIFIED_AT")"
+}
+
+cmd_reports() {
+  printf '{"ok":true,"reports":['
+  if [ -r "$RF_REPORTS_INDEX" ] && [ -s "$RF_REPORTS_INDEX" ]; then
+    _first=1
+    # Emit newest first
+    awk '{ lines[NR] = $0 } END { for (i = NR; i >= 1; i--) print lines[i] }' "$RF_REPORTS_INDEX" | while IFS= read -r _line; do
+      [ -z "$_line" ] && continue
+      if [ "$_first" -eq 0 ]; then printf ','; fi
+      _first=0
+      printf '%s' "$_line"
+    done
+  fi
+  printf ']}\n'
+}
+
+cmd_report() {
+  _id="$1"
+  rf_valid_report_id "$_id" || { rf_json_error "Invalid report id" "BAD_ID"; return 1; }
+  _cdir="$RF_REPORTS_DIR/$_id"
+  [ -d "$_cdir" ] && [ -r "$_cdir/summary.json" ] || { rf_json_error "Report not found" "NOT_FOUND"; return 1; }
+
+  # Mark report read in summary.json and index.jsonl
+  _sum=$(sed 's/"read":false/"read":true/' "$_cdir/summary.json")
+  rf_atomic_write "$_cdir/summary.json" "$_sum
+"
+  if [ -r "$RF_REPORTS_INDEX" ]; then
+    _tmp="${RF_REPORTS_INDEX}.tmp.$$"
+    awk -v id="\"id\":\"$_id\"" '{ if (index($0, id) > 0) sub(/"read":false/, "\"read\":true"); print }' "$RF_REPORTS_INDEX" > "$_tmp" && mv -f "$_tmp" "$RF_REPORTS_INDEX"
+  fi
+
+  _pstore_json="["
+  _pf_first=1
+  if [ -d "$_cdir/pstore" ]; then
+    for _pf in "$_cdir/pstore"/*; do
+      [ -f "$_pf" ] || continue
+      _bn=$(basename "$_pf")
+      _item=$(printf '{"name":"%s","size":%s,"content":"%s"}' \
+        "$(rf_json_str "$_bn")" "$(rf_file_size "$_pf")" "$(rf_json_file_str "$_pf" 65536)")
+      [ "$_pf_first" -eq 0 ] && _pstore_json="${_pstore_json},"
+      _pf_first=0
+      _pstore_json="${_pstore_json}${_item}"
+    done
+  fi
+  _pstore_json="${_pstore_json}]"
+
+  _reclogs_json="["
+  _rl_first=1
+  if [ -d "$_cdir/recovery_logs" ]; then
+    for _rf in "$_cdir/recovery_logs"/*; do
+      [ -f "$_rf" ] || continue
+      _bn=$(basename "$_rf")
+      _item=$(printf '{"name":"%s","size":%s,"content":"%s"}' \
+        "$(rf_json_str "$_bn")" "$(rf_file_size "$_rf")" "$(rf_json_file_str "$_rf" 65536)")
+      [ "$_rl_first" -eq 0 ] && _reclogs_json="${_reclogs_json},"
+      _rl_first=0
+      _reclogs_json="${_reclogs_json}${_item}"
+    done
+  fi
+  _reclogs_json="${_reclogs_json}]"
+
+  printf '{"ok":true,"summary":%s,"pstore":%s,"recovery_logs":%s,"last_kmsg":"%s","dmesg":"%s","logcat":"%s","props":"%s","timeline":"%s"}\n' \
+    "$_sum" "$_pstore_json" "$_reclogs_json" \
+    "$(rf_json_file_str "$_cdir/last_kmsg.txt" 65536)" \
+    "$(rf_json_file_str "$_cdir/dmesg.txt" 65536)" \
+    "$(rf_json_file_str "$_cdir/logcat_boot.txt" 65536)" \
+    "$(rf_json_file_str "$_cdir/props.txt" 32768)" \
+    "$(rf_json_file_str "$_cdir/timeline.log" 32768)"
+}
+
+cmd_delete_report() {
+  _id="$1"
+  rf_valid_report_id "$_id" || { rf_json_error "Invalid report id" "BAD_ID"; return 1; }
+  rm -rf "$RF_REPORTS_DIR/$_id" 2>/dev/null || true
+  if [ -r "$RF_REPORTS_INDEX" ]; then
+    _tmp="${RF_REPORTS_INDEX}.tmp.$$"
+    awk -v id="\"id\":\"$_id\"" 'index($0, id) == 0 { print }' "$RF_REPORTS_INDEX" > "$_tmp" && mv -f "$_tmp" "$RF_REPORTS_INDEX"
+  fi
+  printf '{"ok":true,"deleted":"%s"}\n' "$(rf_json_str "$_id")"
+}
+
+cmd_export_report() {
+  _id="$1"
+  rf_valid_report_id "$_id" || { rf_json_error "Invalid report id" "BAD_ID"; return 1; }
+  _cdir="$RF_REPORTS_DIR/$_id"
+  [ -d "$_cdir" ] || { rf_json_error "Report not found" "NOT_FOUND"; return 1; }
+  mkdir -p "$RF_SDCARD_EXPORT_DIR" 2>/dev/null || { rf_json_error "Cannot create export dir $RF_SDCARD_EXPORT_DIR" "IO_FAIL"; return 1; }
+  _out="$RF_SDCARD_EXPORT_DIR/${_id}.tar.gz"
+  if command -v tar >/dev/null 2>&1 && tar -czf "$_out" -C "$RF_REPORTS_DIR" "$_id" 2>/dev/null; then
+    rf_history_add "export" "ok" "Exported crash report ${_id}" "" "$_out"
+    printf '{"ok":true,"path":"%s"}\n' "$(rf_json_str "$_out")"
+  else
+    _txt="$RF_SDCARD_EXPORT_DIR/${_id}_summary.json"
+    cp "$_cdir/summary.json" "$_txt" 2>/dev/null || { rf_json_error "Export failed" "IO_FAIL"; return 1; }
+    printf '{"ok":true,"path":"%s"}\n' "$(rf_json_str "$_txt")"
+  fi
+}
+
+cmd_history() {
+  printf '{"ok":true,"events":['
+  if [ -r "$RF_HISTORY_FILE" ] && [ -s "$RF_HISTORY_FILE" ]; then
+    _first=1
+    awk '{ lines[NR] = $0 } END { for (i = NR; i >= 1; i--) print lines[i] }' "$RF_HISTORY_FILE" | while IFS= read -r _line; do
+      [ -z "$_line" ] && continue
+      [ "$_first" -eq 0 ] && printf ','
+      _first=0
+      printf '%s' "$_line"
+    done
+  fi
+  printf ']}\n'
+}
+
+cmd_config_get() {
+  rf_config_load
+  printf '{"ok":true,"config":%s}\n' "$(rf_config_json)"
+}
+
+cmd_config_set() {
+  _cs_k="$1"; _cs_v="$2"
+  rf_config_load
+  case "$_cs_k" in
+    MAX_BOOT_ATTEMPTS)
+      rf_valid_uint "$_cs_v" && [ "$_cs_v" -ge 1 ] && [ "$_cs_v" -le 5 ] || { rf_json_error "MAX_BOOT_ATTEMPTS must be 1..5" "RANGE"; return 1; }
+      CFG_MAX_BOOT_ATTEMPTS="$_cs_v" ;;
+    WATCHDOG_TIMEOUT_SEC)
+      rf_valid_uint "$_cs_v" && [ "$_cs_v" -ge 30 ] && [ "$_cs_v" -le 600 ] || { rf_json_error "WATCHDOG_TIMEOUT_SEC must be 30..600" "RANGE"; return 1; }
+      CFG_WATCHDOG_TIMEOUT_SEC="$_cs_v" ;;
+    SETTLE_DELAY_SEC)
+      rf_valid_uint "$_cs_v" && [ "$_cs_v" -ge 0 ] && [ "$_cs_v" -le 60 ] || { rf_json_error "SETTLE_DELAY_SEC must be 0..60" "RANGE"; return 1; }
+      CFG_SETTLE_DELAY_SEC="$_cs_v" ;;
+    AUTO_REBOOT_ON_ROLLBACK)
+      case "$_cs_v" in 0|1) CFG_AUTO_REBOOT_ON_ROLLBACK="$_cs_v" ;; *) rf_json_error "Value must be 0 or 1" "RANGE"; return 1 ;; esac ;;
+    VERIFY_FLASH_WRITE)
+      case "$_cs_v" in 0|1) CFG_VERIFY_FLASH_WRITE="$_cs_v" ;; *) rf_json_error "Value must be 0 or 1" "RANGE"; return 1 ;; esac ;;
+    VERIFY_ROLLBACK_WRITE)
+      case "$_cs_v" in 0|1) CFG_VERIFY_ROLLBACK_WRITE="$_cs_v" ;; *) rf_json_error "Value must be 0 or 1" "RANGE"; return 1 ;; esac ;;
+    STRICT_RECOVERY_ROLLBACK)
+      case "$_cs_v" in 0|1) CFG_STRICT_RECOVERY_ROLLBACK="$_cs_v" ;; *) rf_json_error "Value must be 0 or 1" "RANGE"; return 1 ;; esac ;;
+    CAPTURE_LOGCAT)
+      case "$_cs_v" in 0|1) CFG_CAPTURE_LOGCAT="$_cs_v" ;; *) rf_json_error "Value must be 0 or 1" "RANGE"; return 1 ;; esac ;;
+    DD_BLOCK_SIZE)
+      case "$_cs_v" in 1048576|4194304|8388608) CFG_DD_BLOCK_SIZE="$_cs_v" ;; *) rf_json_error "DD_BLOCK_SIZE must be 1048576, 4194304, or 8388608" "RANGE"; return 1 ;; esac ;;
+    MAX_REPORTS)
+      rf_valid_uint "$_cs_v" && [ "$_cs_v" -ge 3 ] && [ "$_cs_v" -le 50 ] || { rf_json_error "MAX_REPORTS must be 3..50" "RANGE"; return 1; }
+      CFG_MAX_REPORTS="$_cs_v" ;;
+    MIRROR_REPORTS_SDCARD)
+      case "$_cs_v" in 0|1) CFG_MIRROR_REPORTS_SDCARD="$_cs_v" ;; *) rf_json_error "Value must be 0 or 1" "RANGE"; return 1 ;; esac ;;
+    *)
+      rf_json_error "Unknown config key: $_cs_k" "BAD_KEY"; return 1 ;;
+  esac
+  rf_config_save
+  rf_history_add "config" "ok" "Updated ${_cs_k}=${_cs_v}" "" ""
+  printf '{"ok":true,"config":%s}\n' "$(rf_config_json)"
+}
+
+cmd_reboot() {
+  _target="${1:-system}"
+  case "$_target" in
+    system) _arg="" ;;
+    recovery|bootloader|fastboot) _arg="$_target" ;;
+    *) rf_json_error "Invalid reboot target" "BAD_TARGET"; return 1 ;;
+  esac
+  rf_history_add "reboot" "info" "User requested reboot (${_target})" "" ""
+  rf_sync
+  printf '{"ok":true,"target":"%s"}\n' "$(rf_json_str "$_target")"
+  # Fire reboot slightly detached so ksu.exec returns cleanly before killing WebUI
+  if [ "$RF_TEST_MODE" = "1" ]; then
+    "$RF_BIN_REBOOT" $_arg >/dev/null 2>&1 || true
+  else
+    (sleep 1; "$RF_BIN_REBOOT" $_arg >/dev/null 2>&1) &
+  fi
+}
+
+cmd_selftest() {
+  rf_config_load
+  _dd_bs="$CFG_DD_BLOCK_SIZE"
+  _read_mbps="0"
+  _read_ms=0
+  _tested_part=""
+  for _p in init_boot_a init_boot boot_a boot recovery_a recovery vendor_boot_a vendor_boot; do
+    _n=$(rf_resolve_partition_node "$_p" 2>/dev/null) || continue
+    _rp=$(rf_realpath "$_n")
+    _psz=$(rf_block_size "$_rp")
+    _tested_part="$_p"
+    _t0=$(rf_uptime_ms)
+    # Non-destructive 8MB (or smaller) read throughput probe
+    _cnt=2
+    [ "$_dd_bs" -eq 8388608 ] && _cnt=1
+    dd if="$_rp" of=/dev/null bs="$_dd_bs" count="$_cnt" >/dev/null 2>&1 || true
+    _t1=$(rf_uptime_ms)
+    _read_ms=$((_t1 - _t0))
+    [ "$_read_ms" -lt 1 ] && _read_ms=1
+    _bytes=8388608
+    [ "$_psz" -gt 0 ] && [ "$_psz" -lt "$_bytes" ] && _bytes="$_psz"
+    _read_mbps=$(awk -v b="$_bytes" -v ms="$_read_ms" 'BEGIN { printf "%.1f", (b / 1048576.0) / (ms / 1000.0) }')
+    break
+  done
+
+  _has_sha=false; command -v sha256sum >/dev/null 2>&1 && _has_sha=true
+  _has_od=false; command -v od >/dev/null 2>&1 && _has_od=true
+  _has_tar=false; command -v tar >/dev/null 2>&1 && _has_tar=true
+  _has_bdev=false; command -v "$RF_BIN_BLOCKDEV" >/dev/null 2>&1 && _has_bdev=true
+  _pstore=false; [ -d "$RF_PSTORE_DIR" ] && [ -r "$RF_PSTORE_DIR" ] && _pstore=true
+  _kmsg=false; [ -r "$RF_LAST_KMSG" ] && _kmsg=true
+  _rec_cache=false; { [ -d "$RF_RECOVERY_CACHE" ] || [ -d "$RF_RECOVERY_CACHE_ALT" ]; } && _rec_cache=true
+
+  printf '{"ok":true,"tested_partition":"%s","read_ms":%s,"read_mbps":"%s","dd_block_size":%s,"tools":{"sha256sum":%s,"od":%s,"tar":%s,"blockdev":%s},"signals":{"pstore":%s,"last_kmsg":%s,"recovery_cache":%s}}\n' \
+    "$(rf_json_str "$_tested_part")" "$_read_ms" "$_read_mbps" "$_dd_bs" \
+    "$_has_sha" "$_has_od" "$_has_tar" "$_has_bdev" "$_pstore" "$_kmsg" "$_rec_cache"
+}
+
+# ---------------------------------------------------------------------------
+# Lifecycle Hook Implementations
+# ---------------------------------------------------------------------------
+
+cmd_hook_post_fs_data() {
+  # ULTRA-FAST PATH: read single-line mode with shell builtin; exit in <5ms when idle
+  _mode="IDLE"
+  if [ -r "$RF_MODE_FILE" ]; then
+    IFS= read -r _mode < "$RF_MODE_FILE" 2>/dev/null || _mode="IDLE"
+  fi
+  case "$_mode" in
+    ARMED_BOOT|ARMED_RECOVERY) ;;
+    *) return 0 ;;
+  esac
+
+  rf_lock_acquire || return 0
+  rf_config_load
+  rf_active_load
+  rf_detect_crash_signals "$_mode"
+
+  if [ "$_mode" = "ARMED_BOOT" ]; then
+    # Immediate hard-crash check (bootreason or fresh pstore panic delta)
+    if [ "$SIG_CRASH" = "1" ]; then
+      rf_perform_rollback "post_fs_data_crash_signal" "$SIG_LIST" "$SIG_SUMMARY" 1 1
+      return 0
+    fi
+
+    # Dead-man's switch attempt counter check
+    _max="${ACT_MAX_ATTEMPTS:-$CFG_MAX_BOOT_ATTEMPTS}"
+    _att="${ACT_ATTEMPT_COUNT:-0}"
+    if [ "$_att" -ge "$_max" ]; then
+      rf_perform_rollback "boot_attempt_exceeded" "deadman_switch:${_att}/${_max}" \
+        "Previous boot failed to complete (attempt ${_att}/${_max} never cleared by boot_completed)" 1 1
+      return 0
+    fi
+
+    # Otherwise this IS the test boot — persist incremented counter & sync BEFORE continuing boot!
+    ACT_ATTEMPT_COUNT=$((_att + 1))
+    rf_active_save
+    rf_sync
+    rf_history_add "boot_guard" "info" "Armed boot attempt ${ACT_ATTEMPT_COUNT}/${_max} started (post-fs-data)" "$ACT_PARTITION" "reason=${SIG_REASON}"
+    return 0
+  fi
+
+  if [ "$_mode" = "ARMED_RECOVERY" ]; then
+    if [ "$SIG_CRASH" = "1" ]; then
+      # Standalone recovery rollback NEVER forces an extra reboot — let Android boot to show report!
+      rf_perform_rollback "recovery_crash_signal" "$SIG_LIST" "$SIG_SUMMARY" 0 1
+      return 0
+    fi
+    if [ "${ACT_STRICT_RECOVERY:-$CFG_STRICT_RECOVERY_ROLLBACK}" = "1" ] && [ "$SIG_CLEAN_RECOVERY" != "1" ]; then
+      rf_perform_rollback "strict_recovery_guard" "no_clean_recovery_banner" \
+        "Returned to Android without clean recovery boot marker while STRICT_RECOVERY_ROLLBACK=1" 0 1
+      return 0
+    fi
+    rf_history_add "boot_guard" "info" "Returned to Android with ARMED_RECOVERY intact (no crash signal detected)" "$ACT_PARTITION" "signals=${SIG_LIST:-none}"
+    return 0
+  fi
+}
+
+cmd_hook_boot_completed() {
+  _mode=$(rf_mode_get)
+  [ "$_mode" = "ARMED_BOOT" ] || return 0
+  rf_lock_acquire || return 0
+  rf_active_load
+  ACT_ATTEMPT_COUNT=0
+  ACT_VERIFIED_AT=$(rf_now_iso)
+  ACT_LAST_ERROR=""
+  rf_active_save
+  rf_mode_set "VERIFIED"
+  rf_history_add "verify" "ok" "Boot completed & verified — auto-rollback disarmed" "$ACT_PARTITION" "flash=${ACT_FLASH_FILE}"
+  return 0
+}
+
+cmd_hook_service() {
+  # Ultra-fast idle check
+  _mode="IDLE"
+  if [ -r "$RF_MODE_FILE" ]; then
+    IFS= read -r _mode < "$RF_MODE_FILE" 2>/dev/null || _mode="IDLE"
+  fi
+  [ "$_mode" = "ARMED_BOOT" ] || return 0
+
+  rf_config_load
+  rf_active_load
+  _timeout="${ACT_WATCHDOG_TIMEOUT:-$CFG_WATCHDOG_TIMEOUT_SEC}"
+  _settle="${ACT_SETTLE_DELAY:-$CFG_SETTLE_DELAY_SEC}"
+  _poll="${RF_WATCHDOG_POLL_SEC:-2}"
+  _max_zygote_restarts="${RF_MAX_ZYGOTE_RESTARTS:-4}"
+
+  _start_ms=$(rf_uptime_ms)
+  _last_zygote=""
+  _zygote_restarts=0
+  _boot_done_at=0
+
+  while :; do
+    _cur_mode=$(rf_mode_get)
+    [ "$_cur_mode" = "ARMED_BOOT" ] || return 0
+
+    _bc=$(rf_getprop sys.boot_completed)
+    _now_ms=$(rf_uptime_ms)
+    _elapsed_s=$(( (_now_ms - _start_ms) / 1000 ))
+
+    if [ "$_bc" = "1" ]; then
+      if [ "$_boot_done_at" -eq 0 ]; then
+        _boot_done_at="$_now_ms"
+      fi
+      _settled_s=$(( (_now_ms - _boot_done_at) / 1000 ))
+      if [ "$_settled_s" -ge "$_settle" ]; then
+        cmd_hook_boot_completed >/dev/null 2>&1 || true
+        return 0
+      fi
+    else
+      _boot_done_at=0
+      # Track zygote restart flaps (detect crash-loop early without waiting full timeout!)
+      _zstate=$(rf_getprop init.svc.zygote)
+      if [ -n "$_zstate" ] && [ "$_zstate" != "$_last_zygote" ]; then
+        if [ "$_last_zygote" = "running" ] && { [ "$_zstate" = "restarting" ] || [ "$_zstate" = "stopped" ]; }; then
+          _zygote_restarts=$((_zygote_restarts + 1))
+        fi
+        _last_zygote="$_zstate"
+      fi
+
+      if [ "$_zygote_restarts" -ge "$_max_zygote_restarts" ]; then
+        rf_lock_acquire || return 0
+        rf_perform_rollback "zygote_crash_loop" "zygote_restarts:${_zygote_restarts}" \
+          "Live watchdog detected ${_zygote_restarts} zygote restarts before boot_completed" 1 1
+        return 0
+      fi
+
+      if [ "$_elapsed_s" -ge "$_timeout" ]; then
+        rf_lock_acquire || return 0
+        rf_perform_rollback "watchdog_timeout" "boot_timeout:${_elapsed_s}s/${_timeout}s" \
+          "Live watchdog timed out after ${_elapsed_s}s waiting for sys.boot_completed=1" 1 1
+        return 0
+      fi
+    fi
+
+    sleep "$_poll"
+  done
+}
+
+# ---------------------------------------------------------------------------
+# Dispatcher
+# ---------------------------------------------------------------------------
+
+_cmd="${1:-status}"
+shift 2>/dev/null || true
+
+case "$_cmd" in
+  status) cmd_status "$@" ;;
+  partitions) cmd_partitions "$@" ;;
+  files) cmd_files "$@" ;;
+  inspect-image) cmd_inspect_image "$@" ;;
+  backup) cmd_backup "$@" ;;
+  browse-dir) cmd_browse_dir "$@" ;;
+  import-file) cmd_import_file "$@" ;;
+  delete-file) cmd_delete_file "$@" ;;
+  preflight) cmd_preflight "$@" ;;
+  flash) cmd_flash "$@" ;;
+  rollback) cmd_rollback "$@" ;;
+  disarm) cmd_disarm "$@" ;;
+  reports) cmd_reports "$@" ;;
+  report) cmd_report "$@" ;;
+  delete-report) cmd_delete_report "$@" ;;
+  export-report) cmd_export_report "$@" ;;
+  history) cmd_history "$@" ;;
+  config-get) cmd_config_get "$@" ;;
+  config-set) cmd_config_set "$@" ;;
+  reboot) cmd_reboot "$@" ;;
+  selftest) cmd_selftest "$@" ;;
+  hook-post-fs-data) cmd_hook_post_fs_data "$@" ;;
+  hook-service) cmd_hook_service "$@" ;;
+  hook-boot-completed) cmd_hook_boot_completed "$@" ;;
+  *) rf_json_error "Unknown command: $_cmd" "BAD_CMD"; exit 1 ;;
+esac
